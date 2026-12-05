@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 import discord
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 
 from src.models import Campaign, CampaignParticipant, CampaignWinner
 
@@ -64,7 +64,20 @@ async def refresh_campaign_message(bot, campaign_id: int) -> bool:
         message = await channel.fetch_message(message_id)
         await message.edit(embed=embed, view=CampaignPublicView(bot, campaign_id, campaign.asset_id))
         return True
-    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+    except discord.NotFound as exc:
+        if exc.code != 10008:
+            log.exception("Falha ao localizar painel da campanha %s", campaign_id)
+            return False
+        async with bot.db.sessions() as session:
+            await session.execute(
+                update(Campaign)
+                .where(Campaign.id == campaign_id, Campaign.message_id == message_id)
+                .values(message_id=None)
+            )
+            await session.commit()
+        log.info("O Discord informou que a mensagem do painel da campanha %s foi removida.", campaign_id)
+        return False
+    except discord.HTTPException:
         log.exception("Falha ao atualizar painel da campanha %s", campaign_id)
         return False
 
