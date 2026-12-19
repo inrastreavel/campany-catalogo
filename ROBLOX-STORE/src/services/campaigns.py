@@ -17,8 +17,8 @@ def campaign_embed(campaign: Campaign, participant_count: int) -> discord.Embed:
         title=f"🎁 SORTEIO — {campaign.item_name}"[:256],
         description=(
             f"**Prêmio:** {campaign.prize_text}\n\n"
-            f"❤️ **Favoritos confirmados**\n**{campaign.favorite_count:,}**\n\n"
-            f"🎯 **Meta de favoritos**\n**{campaign.target_favorites:,}**\n\n"
+            f"❤️ **Favoritos do item**\n**{campaign.favorite_count:,}**\n\n"
+            f"🎯 **Meta de favoritos (opcional)**\n**{campaign.target_favorites:,}**\n\n"
             f"👥 **Participantes:** {participant_count:,}"
         ).replace(",", "."),
         color=0x5865F2,
@@ -106,7 +106,7 @@ class ClaimPrizeView(discord.ui.View):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.bot.db.sessions() as session:
-            winner = await session.get(CampaignWinner, self.winner_id)
+            winner = await session.get(CampaignWinner, self.winner_id, with_for_update=True)
             if winner is None or winner.status != "pending":
                 await interaction.followup.send(
                     "Esta convocação não está mais disponível.", ephemeral=True
@@ -307,22 +307,17 @@ async def draw_campaign(bot, campaign_id: int) -> str:
     import secrets
 
     async with bot.db.sessions() as session:
-        campaign = await session.get(Campaign, campaign_id)
+        campaign = await session.get(Campaign, campaign_id, with_for_update=True)
         if campaign is None or not campaign.is_active:
             return "A campanha não está ativa."
-        if campaign.favorite_count < campaign.target_favorites:
-            return (
-                f"A meta ainda não foi atingida: **{campaign.favorite_count:,}** de "
-                f"**{campaign.target_favorites:,}** favoritos.".replace(",", ".")
-            )
         already_drawn = await session.execute(
             select(func.count(CampaignWinner.id)).where(
                 CampaignWinner.campaign_id == campaign_id,
-                CampaignWinner.status.in_(["pending", "confirmed"]),
+
             )
         )
         if (already_drawn.scalar() or 0) > 0:
-            return "Já existem ganhadores aguardando resposta ou confirmados. Use a opção de substituir se necessário."
+            return "O sorteio já foi realizado. Use Sortear substituto para trocar um ganhador pendente ou expirado."
 
         participants_result = await session.execute(
             select(CampaignParticipant).where(CampaignParticipant.campaign_id == campaign_id)
@@ -506,6 +501,48 @@ async def restore_campaign_views(bot):
     }
 
 
+async def consultar_favoritos(bot, asset_id):
+    """Usa os detalhes do item quando o contador não responde."""
+    try:
+        count = await asyncio.wait_for(bot.roblox.get_favorite_count(asset_id, None), 12)
+        if type(count) is int and count >= 0:
+            return count
+    except Exception:
+        log.warning("Falha no contador do item %s", asset_id, exc_info=True)
+    try:
+        details = await asyncio.wait_for(bot.roblox.get_asset_details(asset_id), 12)
+        count = details.get("favoriteCount")
+        if type(count) is int and count >= 0:
+            return count
+    except Exception:
+        log.warning("Falha nos detalhes do item %s", asset_id, exc_info=True)
+    return None
+
+
+async def atualizar_favoritos(bot, campaign_id, guild_id):
+    async with bot.db.sessions() as session:
+        campaign = await session.get(Campaign, campaign_id)
+        if not campaign or not campaign.is_active or campaign.guild_id != guild_id:
+            return "Campanha indisponível."
+        asset_id = campaign.asset_id
+        anterior = campaign.favorite_count
+    count = await consultar_favoritos(bot, asset_id)
+    if count is None:
+        return f"Roblox indisponível. Último valor salvo para o item {asset_id}: {anterior}. Você pode sortear mesmo assim."
+    async with bot.db.sessions() as session:
+        change = await session.execute(update(Campaign).where(
+            Campaign.id == campaign_id, Campaign.guild_id == guild_id,
+            Campaign.is_active.is_(True), Campaign.asset_id == asset_id
+        ).values(favorite_count=count))
+        if change.rowcount != 1:
+            return "A campanha mudou durante a consulta. Abra o painel novamente."
+        await session.commit()
+    ok = await refresh_campaign_message(bot, campaign_id)
+    return (f"Item {asset_id} • **{count} favoritos** no Roblox (antes: {anterior}). "
+            + ("Painel atualizado." if ok else "Contagem salva. Confira a mensagem e as permissões do bot.")
+            + " A meta não bloqueia o sorteio.")
+
+
 async def refresh_campaign_counts(bot):
     async with bot.db.sessions() as session:
         result = await session.execute(select(Campaign).where(Campaign.is_active.is_(True)))
@@ -520,12 +557,12 @@ async def refresh_campaign_counts(bot):
                 "Consultando favoritos da campanha: campaign_id=%s asset_id=%s item=%s",
                 campaign.id, asset_id, campaign.item_name,
             )
-            count = await bot.roblox.get_favorite_count(asset_id, None)
+            count = await consultar_favoritos(bot, asset_id)
 
             if count is not None:
                 async with bot.db.sessions() as session:
                     current = await session.get(Campaign, campaign.id)
-                    if current is not None and current.is_active:
+                    if current is not None and current.is_active and current.asset_id == asset_id:
                         previous_count = current.favorite_count
                         current.favorite_count = count
                         await session.commit()
@@ -544,7 +581,7 @@ async def refresh_campaign_counts(bot):
                     select(CampaignWinner).where(
                         CampaignWinner.campaign_id == campaign.id,
                         CampaignWinner.status == "pending",
-                    )
+                    ).with_for_update()
                 )
                 now = datetime.now(timezone.utc)
                 for winner in winners_result.scalars().all():
@@ -570,3 +607,4 @@ async def refresh_campaign_counts(bot):
             await asyncio.sleep(0.8)
 
     log.info("Atualização de favoritos concluída: campanhas_processadas=%s", len(campaigns))
+
