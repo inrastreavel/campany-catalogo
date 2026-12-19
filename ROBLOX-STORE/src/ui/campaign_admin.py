@@ -7,7 +7,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 import discord
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 from sqlalchemy.exc import IntegrityError
 
 from src.models import Campaign, CampaignParticipant, CampaignWinner
@@ -644,6 +644,17 @@ class CampaignManageView(discord.ui.View):
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @discord.ui.button(label="Atualizar favoritos", emoji="🔄", style=discord.ButtonStyle.secondary, row=2)
+    async def atualizar_contador(self, interaction, button):
+        from src.services.campaigns import atualizar_favoritos
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            texto = await atualizar_favoritos(self.bot, self.campaign_id, self.guild_id)
+        except Exception:
+            log.exception("Falha ao atualizar campanha %s", self.campaign_id)
+            texto = "Não consegui atualizar o painel. O sorteio manual continua disponível."
+        await interaction.followup.send(texto, ephemeral=True)
+
     @discord.ui.button(label="Fazer sorteio", emoji="🏆", style=discord.ButtonStyle.primary, row=1)
     async def draw(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -949,23 +960,14 @@ class SubstituteWinnerModal(discord.ui.Modal, title="Sortear substituto"):
                 select(CampaignWinner).where(
                     CampaignWinner.campaign_id == campaign.id,
                     CampaignWinner.position == position,
-                    CampaignWinner.status.in_(["pending", "expired"]),
-                ).order_by(CampaignWinner.attempt.desc())
+                ).order_by(CampaignWinner.attempt.desc()).limit(1)
             )
             previous = result.scalars().first()
-            if previous is None:
+            if previous is None or previous.status not in ("pending", "expired"):
                 await interaction.followup.send(
                     "Não encontrei ganhador pendente ou expirado nessa posição.", ephemeral=True
                 )
                 return
-            deadline = previous.response_deadline
-            if deadline.tzinfo is None:
-                deadline = deadline.replace(tzinfo=timezone.utc)
-            if previous.status == "pending" and datetime.now(timezone.utc) <= deadline:
-                await interaction.followup.send("O prazo do ganhador ainda não terminou.", ephemeral=True)
-                return
-
-            previous.status = "replaced"
             excluded_result = await session.execute(
                 select(CampaignWinner.participant_id).where(CampaignWinner.campaign_id == campaign.id)
             )
@@ -975,11 +977,21 @@ class SubstituteWinnerModal(discord.ui.Modal, title="Sortear substituto"):
             )
             eligible = [p for p in participant_result.scalars().all() if p.id not in excluded]
             if not eligible:
-                previous.status = "expired"
-                await session.commit()
+                await session.rollback()
                 await interaction.followup.send("Não há participantes elegíveis restantes.", ephemeral=True)
                 return
 
+            # A equipe pode substituir antes do prazo, sem invalidar uma confirmação simultânea.
+            changed = await session.execute(
+                update(CampaignWinner).where(
+                    CampaignWinner.id == previous.id,
+                    CampaignWinner.status.in_(["pending", "expired"]),
+                ).values(status="replaced")
+            )
+            if changed.rowcount != 1:
+                await session.rollback()
+                await interaction.followup.send("O resultado já mudou. Confira o ganhador atual.", ephemeral=True)
+                return
             selected = secrets.SystemRandom().choice(eligible)
             now = datetime.now(timezone.utc)
             winner = CampaignWinner(
@@ -1034,3 +1046,4 @@ class SubstituteWinnerModal(discord.ui.Modal, title="Sortear substituto"):
             f"✅ Substituto sorteado: **{username}** para o {position}º lugar.",
             ephemeral=True,
         )
+
