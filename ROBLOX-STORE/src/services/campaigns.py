@@ -317,7 +317,7 @@ async def draw_campaign(bot, campaign_id: int) -> str:
             )
         )
         if (already_drawn.scalar() or 0) > 0:
-            return "O sorteio já foi realizado. Use Sortear substituto para trocar um ganhador pendente ou expirado."
+            return "O sorteio já foi realizado. Use Sortear substituto para escolher as posições que deseja refazer."
 
         participants_result = await session.execute(
             select(CampaignParticipant).where(CampaignParticipant.campaign_id == campaign_id)
@@ -369,33 +369,7 @@ async def draw_campaign(bot, campaign_id: int) -> str:
         )
         for _winner_id, discord_user_id, username, position in created
     ]
-    safe_item_name = discord.utils.escape_mentions(item_name)
-    safe_prize_text = discord.utils.escape_mentions(prize_text)
-    announcement = (
-        f"@here\n🎉 **RESULTADO DO SORTEIO — {safe_item_name}**\n"
-        f"🎁 **Prêmio:** {safe_prize_text}\n\n"
-        + "\n".join(winner_lines)
-    )
-    if any(discord_user_id is None for _winner_id, discord_user_id, _username, _position in created):
-        announcement += "\n\n📩 Ganhadores adicionados pela organização: chamem a equipe para combinar a entrega do prêmio."
-    announcement_sent = False
-    try:
-        channel = bot.get_channel(channel_id)
-        if channel is None:
-            channel = await bot.fetch_channel(channel_id)
-        await channel.send(
-            announcement,
-            allowed_mentions=discord.AllowedMentions(
-                everyone=True, users=True, roles=False, replied_user=False
-            ),
-        )
-        announcement_sent = True
-    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-        log.exception(
-            "Não foi possível publicar o resultado do sorteio: campaign_id=%s channel_id=%s",
-            campaign_id,
-            channel_id,
-        )
+    anuncio = await publicar_resultado(bot, campaign_id, {w[0] for w in created}, inicial=True)
 
     # Self-registered Discord participants receive a direct winner notification.
     # Legacy Roblox-only entries remain eligible but have no Discord DM target.
@@ -417,11 +391,139 @@ async def draw_campaign(bot, campaign_id: int) -> str:
         f"🎉 Sorteio realizado! **{len(created)} ganhador(es)** selecionado(s).\n"
         + "\n".join(winner_lines)
     )
-    if announcement_sent:
-        result += "\nResultado publicado no canal com @here."
-    else:
-        result += "\n⚠️ Não consegui publicar o anúncio no canal; confira as permissões do bot."
-    return result
+    return result + "\n" + anuncio
+
+
+async def _nome_resultado(bot, guild, uid, salvo, roblox_id):
+    nome = str(salvo or "").strip().replace("`", "").replace("\n", " ")[:40]
+    if not uid:
+        if roblox_id and roblox_id > 0:
+            return f"[{discord.utils.escape_markdown(nome)}](https://www.roblox.com/users/{roblox_id}/profile) (Roblox)"
+        return f"`{nome or 'Sem conta vinculada'}`"
+    user = (guild.get_member(uid) if guild else None) or bot.get_user(uid)
+    if not user:
+        try:
+            user = await asyncio.wait_for(bot.fetch_user(uid), 5)
+        except (discord.HTTPException, asyncio.TimeoutError):
+            user = None
+    conta = getattr(user, "name", None)
+    if isinstance(conta, str) and conta.strip():
+        nome = "@" + conta
+    if nome.strip("@ ") in ("", "usuário-desconhecido", "unknown-user"):
+        nome = str(uid)
+    return f"<@{uid}> · `{nome}`"
+
+
+async def publicar_resultado(bot, campanha_id, novos, inicial=False):
+    async with bot.db.sessions() as session:
+        c = await session.get(Campaign, campanha_id)
+        dados = (await session.execute(
+            select(CampaignWinner, CampaignParticipant)
+            .join(CampaignParticipant, CampaignParticipant.id == CampaignWinner.participant_id)
+            .where(CampaignWinner.campaign_id == campanha_id)
+            .order_by(CampaignWinner.position, CampaignWinner.attempt.desc())
+        )).all()
+        atuais = {}
+        for w, p in dados:
+            atuais.setdefault(w.position, (w.id, w.status, p.discord_user_id, p.roblox_username, p.roblox_user_id))
+        guild_id, canal = c.guild_id, c.channel_id
+        titulo, premio = c.item_name, c.prize_text
+    if not atuais:
+        return "Ainda não há resultado. Use Fazer sorteio."
+    guild = bot.get_guild(guild_id)
+    nomes = await asyncio.gather(*(
+        _nome_resultado(bot, guild, uid, nome, rid)
+        for _, _, uid, nome, rid in atuais.values()
+    ))
+    linhas, avisar = [], []
+    for (pos, (wid, status, uid, _, _)), nome in zip(atuais.items(), nomes):
+        marca = {"confirmed": " ✅ Confirmado", "expired": " · Prazo encerrado"}.get(status, "")
+        if wid in novos and not inicial:
+            marca += " 🔁 Novo"
+        if uid and wid in novos:
+            avisar.append(discord.Object(id=uid))
+        linhas.append(f"**{pos}º lugar:** {nome}{marca}")
+    cab = "RESULTADO DO SORTEIO" if inicial else "RESULTADO ATUALIZADO"
+    topo = ("@here\n" if inicial else "") + f"🎉 **{cab} — {discord.utils.escape_mentions(titulo)}**\n🎁 **Prêmio:** {discord.utils.escape_mentions(premio)}\n\n"
+    texto = topo + "\n".join(linhas)
+    kwargs = {}
+    if len(texto) > 2000:
+        kwargs["embed"] = discord.Embed(description="\n".join(linhas), color=0x5865F2)
+        texto = topo + " ".join(f"<@{u.id}>" for u in avisar)
+    try:
+        channel = bot.get_channel(canal) or await bot.fetch_channel(canal)
+        await channel.send(texto, allowed_mentions=discord.AllowedMentions(
+            everyone=inicial, users=avisar or False, roles=False, replied_user=False
+        ), **kwargs)
+    except discord.HTTPException:
+        log.exception("Falha ao enviar resultado da campanha %s", campanha_id)
+        return "Resultado salvo. Confira as permissões e use Republicar resultado."
+    return "Resultado completo publicado no canal."
+
+
+async def substituir_posicoes(bot, guild_id, campanha_id, entrada, incluir_confirmados=False):
+    import re
+    import secrets
+    partes = re.split(r"[,;\s]+", str(entrada).strip())
+    if not partes or any(not re.fullmatch(r"[0-9]{1,2}", s) for s in partes):
+        return "Informe as posições separadas por vírgulas. Exemplo: 1, 3."
+    posicoes = sorted(set(map(int, partes)))
+    if len(posicoes) != len(partes) or not 1 <= posicoes[0] <= posicoes[-1] <= 20:
+        return "Use posições diferentes, de 1 a 20."
+    novos = []
+    async with bot.db.sessions() as session:
+        c = await session.get(Campaign, campanha_id, with_for_update=True)
+        if not c or c.guild_id != guild_id or not c.is_active:
+            return "Campanha inativa ou não encontrada neste servidor."
+        anteriores = (await session.scalars(select(CampaignWinner).where(
+            CampaignWinner.campaign_id == campanha_id
+        ).order_by(CampaignWinner.attempt).with_for_update())).all()
+        atuais = {w.position:w for w in anteriores}
+        for pos in posicoes:
+            if pos not in atuais:
+                return f"O {pos}º lugar ainda não foi sorteado. Nenhuma alteração feita."
+            if atuais[pos].status == "confirmed" and not incluir_confirmados:
+                return (f"O {pos}º lugar já foi confirmado. Para substituir mesmo assim, "
+                        "digite SIM no segundo campo ou ative incluir_confirmados no comando. "
+                        "Nenhuma posição foi alterada.")
+            if atuais[pos].status not in ("pending", "expired", "confirmed"):
+                return f"O {pos}º lugar está encerrado. Nenhuma posição foi alterada."
+        usados = {w.participant_id for w in anteriores}
+        participantes = (await session.scalars(select(CampaignParticipant).where(
+            CampaignParticipant.campaign_id == campanha_id
+        ))).all()
+        elegiveis = [p for p in participantes if p.id not in usados]
+        if len(elegiveis) < len(posicoes):
+            return f"Restam {len(elegiveis)} participantes elegíveis. Nenhuma alteração feita."
+        agora = datetime.now(timezone.utc)
+        minutos, premio, titulo = c.response_timeout_minutes, c.prize_text, c.item_name
+        for pos, p in zip(posicoes, secrets.SystemRandom().sample(elegiveis, len(posicoes))):
+            antes = atuais[pos]
+            alterado = await session.execute(update(CampaignWinner).where(
+                CampaignWinner.id == antes.id, CampaignWinner.status == antes.status
+            ).values(status="replaced"))
+            if alterado.rowcount != 1:
+                await session.rollback()
+                return "O resultado mudou. Confira a lista antes de tentar novamente."
+            w = CampaignWinner(campaign_id=campanha_id, participant_id=p.id, position=pos,
+                attempt=antes.attempt+1, status="pending", drawn_at=agora,
+                response_deadline=agora+timedelta(minutes=minutos))
+            session.add(w)
+            await session.flush()
+            novos.append((w.id,p.discord_user_id,pos))
+        await session.commit()
+    resultado = await publicar_resultado(bot, campanha_id, {n[0] for n in novos})
+    async def avisar(wid, uid, pos):
+        if not uid:
+            return
+        try:
+            user = bot.get_user(uid) or await bot.fetch_user(uid)
+            await user.send(f"🎉 Você foi sorteado(a) em **{pos}º lugar** na campanha **{titulo}**!\n🎁 **Prêmio:** {premio}\nVocê tem **{minutos} minutos** para confirmar.",
+                            view=ClaimPrizeView(bot, wid, uid))
+        except discord.HTTPException:
+            log.warning("Não foi possível enviar DM ao ganhador %s", uid)
+    await asyncio.gather(*(avisar(*n) for n in novos))
+    return "🔁 Posições sorteadas: " + ", ".join(f"{p}º" for p in posicoes) + ". " + resultado
 
 
 async def restore_campaign_views(bot):
@@ -607,4 +709,5 @@ async def refresh_campaign_counts(bot):
             await asyncio.sleep(0.8)
 
     log.info("Atualização de favoritos concluída: campanhas_processadas=%s", len(campaigns))
+
 
