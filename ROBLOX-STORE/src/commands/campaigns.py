@@ -286,113 +286,22 @@ class CampaignCommands(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         campanha_id="ID da campanha",
-        posicao="Número da posição que precisa de substituto (1º, 2º, 3º...)",
+        incluir_confirmados="Permitir trocar também quem confirmou mas não abriu ticket ou não respondeu",
+        posicao="Posições separadas por vírgulas. Exemplo: 1, 3",
     )
     async def replace_winner(
         self,
         interaction: discord.Interaction,
         campanha_id: app_commands.Range[int, 1, 9_007_199_254_740_991],
-        posicao: app_commands.Range[int, 1, 20],
+        posicao: str,
+        incluir_confirmados: bool = False,
     ):
         if not await self._admin(interaction):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        async with self.bot.db.sessions() as session:
-            campaign = await campaign_for_guild(session, interaction.guild_id, campanha_id)
-            if campaign is None:
-                await interaction.followup.send("Campanha não encontrada ou não está ativa neste servidor.", ephemeral=True)
-                return
-            result = await session.execute(
-                select(CampaignWinner).where(
-                    CampaignWinner.campaign_id == campaign.id,
-                    CampaignWinner.position == posicao,
-                ).order_by(CampaignWinner.attempt.desc()).limit(1)
-            )
-            previous = result.scalars().first()
-            if previous is None or previous.status not in ("pending", "expired"):
-                await interaction.followup.send(
-                    "Não encontrei uma convocação pendente ou expirada para essa posição.", ephemeral=True
-                )
-                return
-            campaign_id = campaign.id
-            old_attempt = previous.attempt
-            excluded_result = await session.execute(
-                select(CampaignWinner.participant_id).where(CampaignWinner.campaign_id == campaign_id)
-            )
-            excluded = set(excluded_result.scalars().all())
-            participant_result = await session.execute(
-                select(CampaignParticipant).where(CampaignParticipant.campaign_id == campaign_id)
-            )
-            eligible = [p for p in participant_result.scalars().all() if p.id not in excluded]
-            if not eligible:
-                await session.rollback()
-                await interaction.followup.send("Não há participantes elegíveis restantes para substituir o ganhador.", ephemeral=True)
-                return
-            # A equipe pode substituir antes do prazo, sem invalidar uma confirmação simultânea.
-            changed = await session.execute(
-                update(CampaignWinner).where(
-                    CampaignWinner.id == previous.id,
-                    CampaignWinner.status.in_(["pending", "expired"]),
-                ).values(status="replaced")
-            )
-            if changed.rowcount != 1:
-                await session.rollback()
-                await interaction.followup.send("O resultado já mudou. Confira o ganhador atual.", ephemeral=True)
-                return
-            selected = secrets.SystemRandom().choice(eligible)
-            new_winner = CampaignWinner(
-                campaign_id=campaign_id,
-                participant_id=selected.id,
-                position=posicao,
-                attempt=old_attempt + 1,
-                status="pending",
-                drawn_at=datetime.now(timezone.utc),
-                response_deadline=datetime.now(timezone.utc) + timedelta(minutes=campaign.response_timeout_minutes),
-            )
-            session.add(new_winner)
-            await session.flush()
-            winner_id = new_winner.id
-            discord_user_id = selected.discord_user_id
-            username = selected.roblox_username
-            item_name = campaign.item_name
-            prize_text = campaign.prize_text
-            timeout = campaign.response_timeout_minutes
-            channel_id = campaign.channel_id
-            await session.commit()
-
-        if discord_user_id is not None:
-            try:
-                user = await self.bot.fetch_user(discord_user_id)
-                view = ClaimPrizeView(self.bot, winner_id, discord_user_id)
-                await user.send(
-                    f"🎉 Você foi selecionado(a) como substituto(a) do **{posicao}º lugar** "
-                    f"na campanha **{item_name}**!\n**Roblox:** {username}\n"
-                    f"**Prêmio:** {prize_text}\nVocê tem **{timeout} minutos** para responder.",
-                    view=view,
-                )
-                self.bot.add_view(view)
-            except (discord.Forbidden, discord.HTTPException):
-                log.warning("Não foi possível enviar DM ao vencedor substituto %s", discord_user_id)
-
-        try:
-            channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
-            await channel.send(
-                f"@here\n🔁 **NOVO GANHADOR — {discord.utils.escape_mentions(item_name)}**\n**{posicao}º lugar:** `{discord.utils.escape_mentions(username)}`",
-                allowed_mentions=discord.AllowedMentions(
-                    everyone=True, users=False, roles=False, replied_user=False
-                ),
-            )
-        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-            log.exception(
-                "Não foi possível anunciar o ganhador substituto da campanha %s",
-                campaign_id,
-            )
-
-        await interaction.followup.send(
-            f"✅ Novo participante sorteado para o **{posicao}º lugar**: **{username}**. "
-            "A convocação foi registrada.",
-            ephemeral=True,
-        )
+        from src.services.campaigns import substituir_posicoes
+        texto = await substituir_posicoes(self.bot, interaction.guild_id, campanha_id, posicao, incluir_confirmados)
+        await interaction.followup.send(texto, ephemeral=True)
 
     @app_commands.command(name="campanha_encerrar", description="Encerra uma campanha específica.")
     @app_commands.guild_only()
@@ -418,4 +327,5 @@ class CampaignCommands(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(CampaignCommands(bot))
+
 
