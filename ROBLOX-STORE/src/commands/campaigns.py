@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import discord
 from discord import app_commands
 from discord.ext import commands
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 
 from src.models import Campaign, CampaignParticipant, CampaignWinner
 from src.security import require_admin_context
@@ -261,7 +261,7 @@ class CampaignCommands(commands.Cog):
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(name="campanha_sortear", description="Sorteia uma campanha específica quando a meta for atingida.")
+    @app_commands.command(name="campanha_sortear", description="Sorteia uma campanha específica mesmo antes de atingir a meta.")
     @app_commands.guild_only()
     @app_commands.default_permissions(administrator=True)
     @app_commands.describe(campanha_id="ID da campanha que deseja sortear")
@@ -306,28 +306,16 @@ class CampaignCommands(commands.Cog):
                 select(CampaignWinner).where(
                     CampaignWinner.campaign_id == campaign.id,
                     CampaignWinner.position == posicao,
-                    CampaignWinner.status.in_(["pending", "expired"]),
-                ).order_by(CampaignWinner.attempt.desc())
+                ).order_by(CampaignWinner.attempt.desc()).limit(1)
             )
             previous = result.scalars().first()
-            if previous is None:
+            if previous is None or previous.status not in ("pending", "expired"):
                 await interaction.followup.send(
                     "Não encontrei uma convocação pendente ou expirada para essa posição.", ephemeral=True
                 )
                 return
-            deadline = previous.response_deadline
-            if deadline.tzinfo is None:
-                deadline = deadline.replace(tzinfo=timezone.utc)
-            if previous.status == "pending" and datetime.now(timezone.utc) <= deadline:
-                await interaction.followup.send(
-                    "O prazo desse ganhador ainda não terminou. Aguarde o tempo configurado.", ephemeral=True
-                )
-                return
-            if previous.status == "pending":
-                previous.status = "expired"
             campaign_id = campaign.id
             old_attempt = previous.attempt
-            previous.status = "replaced"
             excluded_result = await session.execute(
                 select(CampaignWinner.participant_id).where(CampaignWinner.campaign_id == campaign_id)
             )
@@ -337,9 +325,19 @@ class CampaignCommands(commands.Cog):
             )
             eligible = [p for p in participant_result.scalars().all() if p.id not in excluded]
             if not eligible:
-                previous.status = "expired"
-                await session.commit()
+                await session.rollback()
                 await interaction.followup.send("Não há participantes elegíveis restantes para substituir o ganhador.", ephemeral=True)
+                return
+            # A equipe pode substituir antes do prazo, sem invalidar uma confirmação simultânea.
+            changed = await session.execute(
+                update(CampaignWinner).where(
+                    CampaignWinner.id == previous.id,
+                    CampaignWinner.status.in_(["pending", "expired"]),
+                ).values(status="replaced")
+            )
+            if changed.rowcount != 1:
+                await session.rollback()
+                await interaction.followup.send("O resultado já mudou. Confira o ganhador atual.", ephemeral=True)
                 return
             selected = secrets.SystemRandom().choice(eligible)
             new_winner = CampaignWinner(
@@ -420,3 +418,4 @@ class CampaignCommands(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(CampaignCommands(bot))
+
