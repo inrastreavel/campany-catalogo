@@ -661,6 +661,17 @@ class CampaignManageView(discord.ui.View):
         result = await draw_campaign(self.bot, self.campaign_id)
         await interaction.followup.send(result, ephemeral=True)
 
+    @discord.ui.button(label="Republicar resultado", emoji="📋", style=discord.ButtonStyle.secondary, row=2)
+    async def republicar(self, interaction, button):
+        from src.services.campaigns import publicar_resultado
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.bot.db.sessions() as session:
+            campanha = await session.get(Campaign, self.campaign_id)
+            if not campanha or campanha.guild_id != self.guild_id:
+                return await interaction.followup.send("Campanha indisponível.", ephemeral=True)
+        texto = await publicar_resultado(self.bot, self.campaign_id, set())
+        await interaction.followup.send(texto, ephemeral=True)
+
     @discord.ui.button(label="Sortear substituto", emoji="🔁", style=discord.ButtonStyle.secondary, row=1)
     async def substitute(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(
@@ -927,7 +938,12 @@ class EditCampaignModal(discord.ui.Modal, title="Editar campanha ativa"):
 
 
 class SubstituteWinnerModal(discord.ui.Modal, title="Sortear substituto"):
-    position = discord.ui.TextInput(label="Posição que precisa de substituto", placeholder="Ex.: 1", max_length=2)
+    position = discord.ui.TextInput(label="Quais posições deseja sortear de novo?", placeholder="1 ou 1, 3 ou 1, 2, 3", max_length=80)
+    incluir = discord.ui.TextInput(
+        label="Trocar também quem confirmou? (opcional)",
+        placeholder="Digite SIM para trocar mesmo sem retorno no ticket",
+        required=False, max_length=5,
+    )
 
     def __init__(self, bot, owner_id: int, guild_id: int, campaign_id: int):
         super().__init__(timeout=300)
@@ -942,108 +958,13 @@ class SubstituteWinnerModal(discord.ui.Modal, title="Sortear substituto"):
             action="sortear substituto pelo configcatalogo",
         ):
             return
-        try:
-            position = int(str(self.position.value).strip())
-            if not 1 <= position <= 20:
-                raise ValueError
-        except ValueError:
-            await interaction.response.send_message("Informe uma posição entre 1 e 20.", ephemeral=True)
-            return
-
+        from src.services.campaigns import substituir_posicoes
         await interaction.response.defer(ephemeral=True, thinking=True)
-        async with self.bot.db.sessions() as session:
-            campaign = await session.get(Campaign, self.campaign_id)
-            if campaign is None or campaign.guild_id != self.guild_id or not campaign.is_active:
-                await interaction.followup.send("Esta campanha não está mais ativa.", ephemeral=True)
-                return
-            result = await session.execute(
-                select(CampaignWinner).where(
-                    CampaignWinner.campaign_id == campaign.id,
-                    CampaignWinner.position == position,
-                ).order_by(CampaignWinner.attempt.desc()).limit(1)
-            )
-            previous = result.scalars().first()
-            if previous is None or previous.status not in ("pending", "expired"):
-                await interaction.followup.send(
-                    "Não encontrei ganhador pendente ou expirado nessa posição.", ephemeral=True
-                )
-                return
-            excluded_result = await session.execute(
-                select(CampaignWinner.participant_id).where(CampaignWinner.campaign_id == campaign.id)
-            )
-            excluded = set(excluded_result.scalars().all())
-            participant_result = await session.execute(
-                select(CampaignParticipant).where(CampaignParticipant.campaign_id == campaign.id)
-            )
-            eligible = [p for p in participant_result.scalars().all() if p.id not in excluded]
-            if not eligible:
-                await session.rollback()
-                await interaction.followup.send("Não há participantes elegíveis restantes.", ephemeral=True)
-                return
-
-            # A equipe pode substituir antes do prazo, sem invalidar uma confirmação simultânea.
-            changed = await session.execute(
-                update(CampaignWinner).where(
-                    CampaignWinner.id == previous.id,
-                    CampaignWinner.status.in_(["pending", "expired"]),
-                ).values(status="replaced")
-            )
-            if changed.rowcount != 1:
-                await session.rollback()
-                await interaction.followup.send("O resultado já mudou. Confira o ganhador atual.", ephemeral=True)
-                return
-            selected = secrets.SystemRandom().choice(eligible)
-            now = datetime.now(timezone.utc)
-            winner = CampaignWinner(
-                campaign_id=campaign.id,
-                participant_id=selected.id,
-                position=position,
-                attempt=previous.attempt + 1,
-                status="pending",
-                drawn_at=now,
-                response_deadline=now + timedelta(minutes=campaign.response_timeout_minutes),
-            )
-            session.add(winner)
-            await session.flush()
-            winner_id = winner.id
-            user_id = selected.discord_user_id
-            username = selected.roblox_username
-            item_name = campaign.item_name
-            prize = campaign.prize_text
-            timeout = campaign.response_timeout_minutes
-            channel_id = campaign.channel_id
-            await session.commit()
-
-        if user_id is not None:
-            try:
-                user = await self.bot.fetch_user(user_id)
-                view = ClaimPrizeView(self.bot, winner_id, user_id)
-                await user.send(
-                    f"🎉 Você foi selecionado(a) como substituto(a) do **{position}º lugar** "
-                    f"na campanha **{item_name}**!\n**Roblox:** {username}\n"
-                    f"**Prêmio:** {prize}\nVocê tem **{timeout} minutos** para responder.",
-                    view=view,
-                )
-                self.bot.add_view(view)
-            except (discord.Forbidden, discord.HTTPException):
-                log.warning("Não foi possível enviar DM ao vencedor substituto %s", user_id)
-
         try:
-            channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
-            await channel.send(
-                f"@here\n🔁 **NOVO GANHADOR — {discord.utils.escape_mentions(item_name)}**\n**{position}º lugar:** `{discord.utils.escape_mentions(username)}`",
-                allowed_mentions=discord.AllowedMentions(
-                    everyone=True, users=False, roles=False, replied_user=False
-                ),
+            texto = await substituir_posicoes(self.bot, self.guild_id, self.campaign_id, self.position.value,
+                incluir_confirmados=str(self.incluir.value or "").strip().casefold() == "sim",
             )
-        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-            log.exception(
-                "Não foi possível anunciar o ganhador substituto da campanha %s",
-                self.campaign_id,
-            )
-
-        await interaction.followup.send(
-            f"✅ Substituto sorteado: **{username}** para o {position}º lugar.",
-            ephemeral=True,
-        )
-
+        except Exception:
+            log.exception("Falha na substituição da campanha %s", self.campaign_id)
+            texto = "Falha ao processar. Use Republicar resultado para conferir os ganhadores antes de tentar novamente."
+        await interaction.followup.send(texto, ephemeral=True)
